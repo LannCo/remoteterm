@@ -127,6 +127,18 @@ If you're on Linux ARM64, run the following:
 USE_SYSTEM_FPM=1 task package
 ```
 
+## Local macOS builds (no CI)
+
+On an Apple Silicon Mac, `scripts/build-local-macos.sh` produces the same arm64 dmg + zip as the macOS CI workflow without any CI dependency. It bootstraps everything (clones the repo if missing, vendors the pinned Go and Zig toolchains — checksum-verified against this repository's pins — and installs npm deps), then packages with the same invocation the workflow uses.
+
+```sh
+scripts/build-local-macos.sh            # pull latest main, then build
+scripts/build-local-macos.sh --no-pull  # build without pulling
+scripts/build-local-macos.sh --install  # build, then install to /Applications and relaunch
+```
+
+Artifacts land in `make/`. The script keeps itself current: pinned versions are read from the repo files on every run, so toolchain bumps need no script changes. If you change the macOS workflow's structure, check `scripts/build-local-macos.sh` — the two mirror each other.
+
 ## Debugging
 
 ### Frontend logs

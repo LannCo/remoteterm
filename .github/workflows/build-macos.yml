@@ -1,4 +1,7 @@
 name: Build macOS
+# A local-macOS mirror of this workflow lives at scripts/build-local-macos.sh —
+# it reads its pins from this file, so version bumps propagate automatically;
+# structural changes here need mirroring there.
 on:
     workflow_dispatch:
         inputs:
