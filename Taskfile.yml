@@ -134,7 +134,11 @@ tasks:
             - task: package:macresources
             - npm run build:prod && npm exec electron-builder -- -c electron-builder.config.cjs -p never {{.CLI_ARGS}}
         deps:
-            - clean
+            # No `clean` here: it races with these deps' up-to-date checks (deleting the
+            # outputs the checks validate, so a no-change rebuild skips the backend and
+            # packaging then fails on the missing binary). electron-vite empties its own
+            # output dirs every build; the backend/scaffold checksums guard staleness.
+            # Run `task clean` manually for a from-scratch tree.
             - npm:install
             - build:backend
             - build:tsunamiscaffold

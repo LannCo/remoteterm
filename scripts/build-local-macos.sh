@@ -133,7 +133,13 @@ else
 fi
 
 # --- build + package (same invocation as CI) -----------------------------
+# Clear make/ (pure output — nothing's up-to-date check depends on it) so old
+# artifacts don't accumulate across versions. dist/ is NOT cleared: the
+# backend/scaffold up-to-date checks depend on it, and task package no longer
+# runs clean for exactly that reason (see the comment on the package task in
+# Taskfile.yml).
 log "packaging arm64 dmg + zip"
+rm -rf "$REPO_DIR/make"
 USE_SYSTEM_FPM=true ./node_modules/.bin/task package MAC_ARCHS=arm64 -- --mac dmg zip --arm64
 
 # --- artifacts -----------------------------------------------------------
