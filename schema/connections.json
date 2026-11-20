@@ -161,19 +161,37 @@
         },
         "ssh:localforward": {
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/PortForwardRule"
           },
           "type": "array"
         },
         "ssh:remoteforward": {
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/PortForwardRule"
           },
           "type": "array"
         }
       },
       "additionalProperties": false,
       "type": "object"
+    },
+    "PortForwardRule": {
+      "properties": {
+        "rule": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "rule"
+      ]
     }
   },
   "additionalProperties": {

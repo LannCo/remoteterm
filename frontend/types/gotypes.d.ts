@@ -592,8 +592,7 @@ declare global {
         builderid: string;
         targetblockid?: string;
         targetaction?: string;
-
-};
+    };
 
     // wshrpc.CommandPromptData
     type CommandPromptData = {
@@ -728,8 +727,7 @@ declare global {
     type CommandRequestBuilderRebuildData = {
         builderid: string;
         autorun?: boolean;
-
-};
+    };
 
     // wshrpc.CommandResolveDirectionalData
     type CommandResolveDirectionalData = {
