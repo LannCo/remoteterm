@@ -221,6 +221,32 @@ A connection you know is stable (wired, server room) can be tightened further:
 }
 ```
 
+### Tuning for High-Latency Links That Flap
+
+A link with intermittent latency spikes — airport or hotel Wi-Fi, VPN and WireGuard tunnels, satellite — can produce a flapping pattern: the connection repeatedly cycles through stall detection, forced disconnect, and reconnect, even though it never fully dies. The cycle starts when a latency spike exceeds the stall threshold (default 3 seconds): the monitor declares the connection stalled, the auto-disconnect threshold (default 5 seconds) forces a disconnect, and the scheduler redials — until the next spike repeats the cycle.
+
+Widen the thresholds so ordinary spikes ride out without triggering auto-disconnect:
+
+```json
+{
+  "connections": {
+    "user@tunnel-target": {
+      "conn:keepaliveinterval": 10,
+      "conn:stallthreshold": 15,
+      "conn:stalldisconnectthreshold": 60,
+      "conn:reconnecttimeout": 15,
+      "conn:reconnectinterval": 10
+    }
+  }
+}
+```
+
+With these values a spike must hold the connection unresponsive for 15 seconds before it is flagged stalled, and a real stall persists a full minute before the connection is forced down. The reconnect dial itself gets 15 seconds to complete the SSH handshake over the slow path.
+
+If the link degrades often enough that even a 60-second grace period is not enough, set `conn:stallautodisconnect` to `false`. The connection is then never force-disconnected on stall: the UI still shows the stalled state, and the connection recovers on its own when the network does. The trade-off is detection speed — a genuinely dead link is discovered only by the OS-level TCP timeout, which can leave a zombie connection blocking reconnection for 30+ seconds (see [Auto-Disconnect](#auto-disconnect)).
+
+When the underlying path is a VPN or WireGuard tunnel, repeated stalls can also come from the tunnel itself rather than from SSH. NAT gateways on captive networks drop idle UDP mappings (WireGuard's `PersistentKeepalive` setting addresses this), and an oversized MTU on the tunnel lets small terminal traffic through while larger transfers stall. If terminal traffic stays responsive while file transfers and other bulk traffic die, check the tunnel's MTU and keepalive settings before widening these thresholds.
+
 ## Connection Health States
 
 | State | Description |
@@ -236,9 +262,9 @@ The `stalled` state indicates the connection may be dead. If stall persists beyo
 
 Check if the connection uses password authentication without a stored secret. If `ssh:passwordauthentication` is true and `ssh:passwordsecretname` is not set, the scheduler is skipped. Store the password in the secret store or set `ssh:batchmode` to true.
 
-### Connection disconnects too aggressively
+### Connection repeatedly disconnects and reconnects (flapping)
 
-If the remote server has high latency (satellite, international), the 5-second auto-disconnect threshold may be too short. Increase `conn:stalldisconnectthreshold` in `connections.json`.
+On a link with latency spikes (airport Wi-Fi, VPN or WireGuard tunnel, satellite), the connection can cycle through stall → auto-disconnect → reconnect every few minutes without ever fully dying. This is the auto-disconnect threshold reacting to latency spikes rather than to a dead link. See [Tuning for High-Latency Links That Flap](#tuning-for-high-latency-links-that-flap) for the recommended settings.
 
 ### Scheduler stops after 5 minutes
 
