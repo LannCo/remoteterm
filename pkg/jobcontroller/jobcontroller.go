@@ -81,6 +81,7 @@ const MetaKey_TotalGap = "totalgap"
 const JobOutputFileName = "term"
 const AutoReconnectDelay = 1 * time.Second
 const AutoReconnectCooldown = 30 * time.Second
+const StreamRecoveryCooldown = 10 * time.Second
 
 type connState struct {
 	actual      bool
@@ -122,6 +123,14 @@ type drainProgressInfo struct {
 	lastEventAt time.Time
 }
 
+// drainEpisodeInfo tracks the catch-up episode baseline across interrupted
+// reconnects so the displayed total stays stable while bytes already delivered
+// are not resent.
+type drainEpisodeInfo struct {
+	totalBytes         int64
+	lastRemainingBytes int64
+}
+
 type jobState struct {
 	stateLock       sync.Mutex
 	isConnecting    bool
@@ -158,9 +167,14 @@ var (
 	// jobDrainProgress tracks UX-1.7 disk drain / catch-up progress per job.
 	jobDrainProgress = ds.MakeSyncMap[drainProgressInfo]()
 
+	// jobDrainEpisode tracks the catch-up episode baseline per job.
+	jobDrainEpisode = ds.MakeSyncMap[drainEpisodeInfo]()
+
 	jobTerminationMessageWritten = ds.MakeSyncMap[bool]()
 
 	lastAutoReconnectAttempt = ds.MakeSyncMap[int64]()
+
+	lastStreamRecoveryAttempt = ds.MakeSyncMap[int64]()
 
 	reconnectConnGroup       singleflight.Group
 	reconnectRouteGroup      singleflight.Group
@@ -388,15 +402,46 @@ func GetBlockJobStatus(ctx context.Context, blockId string) (*wshrpc.BlockJobSta
 func setJobDrainProgress(ctx context.Context, jobId string, active bool, total, remaining int64) {
 	if !active || remaining <= 0 {
 		jobDrainProgress.Delete(jobId)
-	} else {
-		jobDrainProgress.Set(jobId, drainProgressInfo{
-			active:         true,
-			totalBytes:     total,
-			remainingBytes: remaining,
-			lastEventAt:    time.Now(),
-		})
+		jobDrainEpisode.Delete(jobId)
+		sendBlockJobStatusEventByJobId(ctx, jobId)
+		return
 	}
+	displayTotal := total
+	if ep, ok := jobDrainEpisode.GetEx(jobId); ok {
+		displayTotal = ep.totalBytes
+		if remaining > ep.lastRemainingBytes {
+			displayTotal += remaining - ep.lastRemainingBytes
+		}
+		if displayTotal < remaining {
+			displayTotal = remaining
+		}
+	}
+	if displayTotal < remaining {
+		displayTotal = remaining
+	}
+	jobDrainEpisode.Set(jobId, drainEpisodeInfo{totalBytes: displayTotal, lastRemainingBytes: remaining})
+	jobDrainProgress.Set(jobId, drainProgressInfo{
+		active:         true,
+		totalBytes:     displayTotal,
+		remainingBytes: remaining,
+		lastEventAt:    time.Now(),
+	})
 	sendBlockJobStatusEventByJobId(ctx, jobId)
+}
+
+// clearJobDrainProgress removes the displayed drain progress for a job and
+// publishes a block job status event if progress was shown. When clearEpisode
+// is false the episode baseline is kept so a resumed drain continues the same
+// catch-up total.
+func clearJobDrainProgress(ctx context.Context, jobId string, clearEpisode bool) {
+	_, existed := jobDrainProgress.GetEx(jobId)
+	jobDrainProgress.Delete(jobId)
+	if clearEpisode {
+		jobDrainEpisode.Delete(jobId)
+	}
+	if existed {
+		sendBlockJobStatusEventByJobId(ctx, jobId)
+	}
 }
 
 func sendBlockJobStatusEventByJobId(ctx context.Context, jobId string) {
@@ -420,8 +465,13 @@ func noteDrainBytesReceived(ctx context.Context, jobId string, n int) {
 	drain.remainingBytes -= int64(n)
 	if drain.remainingBytes <= 0 {
 		jobDrainProgress.Delete(jobId)
+		jobDrainEpisode.Delete(jobId)
 		sendBlockJobStatusEventByJobId(ctx, jobId)
 		return
+	}
+	if ep, ok := jobDrainEpisode.GetEx(jobId); ok {
+		ep.lastRemainingBytes = drain.remainingBytes
+		jobDrainEpisode.Set(jobId, ep)
 	}
 	now := time.Now()
 	shouldPublish := now.Sub(drain.lastEventAt) >= 250*time.Millisecond
@@ -495,6 +545,11 @@ func streamHealthWatchdog() {
 // jobmanager (spec: .pi/specs/stream-data-path-resilience.md). Reports arrive
 // only on state transitions or while stalled, so logging each is low-volume.
 func HandleStreamStatusReport(data wshrpc.CommandStreamStatusData) {
+	if data.StreamId != "" {
+		if currentStreamId, ok := jobStreamIds.GetEx(data.JobId); ok && currentStreamId != "" && currentStreamId != data.StreamId {
+			return
+		}
+	}
 	health, _ := jobStreamHealth.GetEx(data.JobId)
 	prev := health.remoteState
 	health.remoteState = data.State
@@ -508,6 +563,56 @@ func HandleStreamStatusReport(data wshrpc.CommandStreamStatusData) {
 			data.JobId, data.StreamId, prev, data.State, data.SentNotAcked, data.BufCount, data.RWnd,
 			time.Duration(data.LastAckAgeMs)*time.Millisecond, data.RetryCount, data.DiskBufBytes)
 	}
+	if data.State == wshrpc.StreamStateDiskBuffer {
+		maybeRecoverParkedStream(data.JobId)
+	}
+}
+
+// maybeRecoverParkedStream triggers a stream recovery when a remote jobmanager
+// reports a parked disconnected-diskbuffer stream on a connection that still
+// looks healthy. A connection-level reconnect handles the case where the
+// connection is down. Recovery shares jobReconnectLocks with ReconnectJob and
+// RestartBlockStream through ReconnectJobRoute.
+func maybeRecoverParkedStream(jobId string) {
+	ctx, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelFn()
+	job, err := rtstore.DBGet[*remotetermobj.Job](ctx, jobId)
+	if err != nil || job == nil || !isJobManagerRunning(job) {
+		return
+	}
+
+	isConnected, err := conncontroller.IsConnected(job.Connection)
+	if err != nil || !isConnected {
+		return
+	}
+	if conncontroller.IsSuppressAutoReconnectByName(job.Connection) {
+		return
+	}
+
+	now := time.Now().Unix()
+	allowed := lastStreamRecoveryAttempt.TestAndSet(jobId, now, func(prev int64, exists bool) bool {
+		if !exists {
+			return true
+		}
+		return time.Duration(now-prev)*time.Second >= StreamRecoveryCooldown
+	})
+	if !allowed {
+		return
+	}
+
+	log.Printf("[job:%s] remote stream parked in disconnected-diskbuffer on healthy connection, triggering stream recovery", jobId)
+	go func() {
+		defer func() {
+			panichandler.PanicHandler("jobcontroller:maybeRecoverParkedStream", recover())
+		}()
+		recoveryCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := ReconnectJobRoute(recoveryCtx, jobId, nil); err != nil {
+			log.Printf("[job:%s] stream recovery failed: %v", jobId, err)
+		} else {
+			log.Printf("[job:%s] stream recovery succeeded", jobId)
+		}
+	}()
 }
 
 func connReconcileWorker() {
@@ -647,6 +752,9 @@ func handleRouteEvent(event *wps.WaveEvent, newStatus string) {
 			jobId := strings.TrimPrefix(scope, "job:")
 			SetJobConnStatus(jobId, newStatus)
 			log.Printf("[job:%s] connection status changed to %s", jobId, newStatus)
+			if newStatus == JobConnStatus_Disconnected {
+				clearJobDrainProgress(ctx, jobId, false)
+			}
 
 			job, err := rtstore.DBGet[*remotetermobj.Job](ctx, jobId)
 			if err != nil {
@@ -922,7 +1030,7 @@ func onConnectionUp(connName string) {
 			_, checkErr2 := CheckJobConnected(checkCtx, jobId)
 			checkCancel()
 			if checkErr2 == nil {
-				if health, ok := jobStreamHealth.GetEx(jobId); ok && health.active {
+				if health, ok := jobStreamHealth.GetEx(jobId); hasActiveStream(health, ok) {
 					log.Printf("[job:%s] skipping retry: already connected with active stream", jobId)
 					recovered[jobId] = true
 					continue
@@ -1038,6 +1146,18 @@ func needsInteractiveAuth(connName string) bool {
 
 func onConnectionDown(connName string) {
 	log.Printf("[conn:%s] connection became disconnected", connName)
+	ctx, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelFn()
+	jobs, err := rtstore.DBGetAllObjsByType[*remotetermobj.Job](ctx, remotetermobj.OType_Job)
+	if err != nil {
+		log.Printf("[conn:%s] error listing jobs to clear drain progress: %v", connName, err)
+	} else {
+		for _, job := range jobs {
+			if job.Connection == connName && isJobManagerRunning(job) {
+				clearJobDrainProgress(ctx, job.OID, false)
+			}
+		}
+	}
 	startReconnectScheduler(connName)
 }
 
@@ -1579,7 +1699,13 @@ func GetNumJobsConnected() int {
 // healthy Connected job from failure mode B (Connected-but-no-stream), where
 // the job/route is Connected but nothing is draining the remote stream.
 func hasActiveStream(health streamHealthInfo, healthOk bool) bool {
-	return healthOk && health.active
+	if !healthOk || !health.active {
+		return false
+	}
+	if health.remoteState == wshrpc.StreamStateDiskBuffer {
+		return false
+	}
+	return true
 }
 
 // registerNewJobStream records a freshly created job stream and marks it active
@@ -1889,10 +2015,15 @@ func truncateJobFile(ctx context.Context, jobId string, size int64) error {
 }
 
 func runOutputLoop(ctx context.Context, jobId string, streamId string, reader *streamclient.Reader) {
+	streamEnded := false
 	defer reader.Close()
 	defer func() {
 		health, _ := jobStreamHealth.GetEx(jobId)
 		if health.streamId == streamId {
+			// Clear drain progress before marking the loop inactive: a restart's
+			// waitForStreamLoopExit polls health.active, so clearing after the flag
+			// would let the new drain seed progress that this clear then removes.
+			clearJobDrainProgress(context.Background(), jobId, streamEnded)
 			health.active = false
 			jobStreamHealth.Set(jobId, health)
 		}
@@ -1934,6 +2065,7 @@ func runOutputLoop(ctx context.Context, jobId string, streamId string, reader *s
 		}
 
 		if err == io.EOF {
+			streamEnded = true
 			log.Printf("[job:%s] stream ended (EOF)", jobId)
 			updateErr := rtstore.DBUpdateFn(ctx, jobId, func(job *remotetermobj.Job) {
 				job.StreamDone = true
@@ -1946,6 +2078,7 @@ func runOutputLoop(ctx context.Context, jobId string, streamId string, reader *s
 		}
 
 		if err != nil {
+			streamEnded = true
 			log.Printf("[job:%s] stream error: %v", jobId, err)
 			streamErr := err.Error()
 			updateErr := rtstore.DBUpdateFn(ctx, jobId, func(job *remotetermobj.Job) {
@@ -2149,6 +2282,7 @@ func remoteTerminateJobManager(ctx context.Context, job *remotetermobj.Job) erro
 	if updateErr != nil {
 		log.Printf("[job:%s] error updating job status after termination: %v", job.OID, updateErr)
 	} else {
+		clearJobDrainProgress(ctx, job.OID, true)
 		sendBlockJobStatusEventByJob(ctx, updatedJob)
 	}
 
@@ -2203,6 +2337,7 @@ func doReconnectJob(ctx context.Context, jobId string, rtOpts *remotetermobj.Run
 		restartErr := restartStreaming(ctx, jobId, true, rtOpts)
 		if restartErr != nil {
 			log.Printf("[job:%s] stream restart for Connected-but-no-stream failed: %v (marking Disconnected so it is retried)", jobId, restartErr)
+			clearJobDrainProgress(ctx, jobId, false)
 			SetJobConnStatus(jobId, JobConnStatus_Disconnected)
 			sendBlockJobStatusEventByJob(ctx, job)
 		}
@@ -2257,6 +2392,7 @@ func doReconnectJob(ctx context.Context, jobId string, rtOpts *remotetermobj.Run
 	rtnData, err := wshclient.RemoteReconnectToJobManagerCommand(bareRpc, reconnectData, rpcOpts)
 	if err != nil {
 		log.Printf("[job:%s] RemoteReconnectToJobManagerCommand failed: %v", jobId, err)
+		clearJobDrainProgress(ctx, jobId, false)
 		return fmt.Errorf("failed to reconnect to job manager: %w", err)
 	}
 
@@ -2275,8 +2411,10 @@ func doReconnectJob(ctx context.Context, jobId string, rtOpts *remotetermobj.Run
 				sendBlockJobStatusEventByJob(ctx, updatedJob)
 			}
 			writeJobTerminationMessage(ctx, jobId, updatedJob, "[session gone]")
+			clearJobDrainProgress(ctx, jobId, true)
 			return fmt.Errorf("job manager has exited: %s", rtnData.Error)
 		}
+		clearJobDrainProgress(ctx, jobId, false)
 		return fmt.Errorf("failed to reconnect to job manager: %s", rtnData.Error)
 	}
 
@@ -2287,6 +2425,7 @@ func doReconnectJob(ctx context.Context, jobId string, rtOpts *remotetermobj.Run
 	defer cancelFn()
 	err = wshutil.DefaultRouter.WaitForRegister(waitCtx, routeId)
 	if err != nil {
+		clearJobDrainProgress(ctx, jobId, false)
 		return fmt.Errorf("route did not establish after successful reconnection: %w", err)
 	}
 
@@ -2301,6 +2440,7 @@ func doReconnectJob(ctx context.Context, jobId string, rtOpts *remotetermobj.Run
 	reconnectErr := restartStreaming(ctx, jobId, true, rtOpts)
 	if reconnectErr != nil {
 		log.Printf("[job:%s] restartStreaming failed after successful reconnect: %v (leaving job Disconnected so it is retried)", jobId, reconnectErr)
+		clearJobDrainProgress(ctx, jobId, false)
 		SetJobConnStatus(jobId, JobConnStatus_Disconnected)
 		sendBlockJobStatusEventByJob(ctx, job)
 		return reconnectErr
@@ -2758,6 +2898,9 @@ func DeleteJob(ctx context.Context, jobId string) error {
 	}
 	// Only after the row is gone: a reconnect that creates a fresh mutex now fails its job lookup.
 	jobReconnectLocks.Delete(jobId)
+	jobDrainProgress.Delete(jobId)
+	jobDrainEpisode.Delete(jobId)
+	lastStreamRecoveryAttempt.Delete(jobId)
 	return nil
 }
 

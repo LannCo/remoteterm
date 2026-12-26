@@ -26,6 +26,7 @@ var (
 	MaxConsecutiveSendFails  = 20
 	MaxSendFailureDuration   = 30 * time.Second
 	SendDataEnqueueTimeoutMs = int64(10) // fail-fast enqueue timeout for StreamData RPCs
+	stallWatchdogInterval    = 10 * time.Second
 )
 
 const (
@@ -87,6 +88,11 @@ type StreamManager struct {
 	// StreamStatusReport RPC. Wired by jobmanager Setup; nil disables reporting.
 	statusFn func(wshrpc.CommandStreamStatusData)
 
+	// parkedOnDiskBuffer is set when sustained send failures park the stream in
+	// disconnected-diskbuffer mode. While parked, stallWatchdog repeats the
+	// status report so a report dropped during the outage is retried.
+	parkedOnDiskBuffer bool
+
 	// terminal state - once true, stream is complete
 	terminalEventAcked bool
 	closed             bool
@@ -134,21 +140,27 @@ func MakeStreamManagerWithSizes(cwndSize, cirbufSize int) *StreamManager {
 // the signature of a wedged output stream (window full, ACKs stopped). Logs are
 // rate-limited to once per tick (10s).
 func (sm *StreamManager) stallWatchdog() {
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(stallWatchdogInterval)
 	defer ticker.Stop()
 	for range ticker.C {
 		sm.lock.Lock()
-		connected := sm.connected
+		if !sm.connected {
+			if sm.parkedOnDiskBuffer {
+				sm.emitStatusLocked(wshrpc.StreamStateDiskBuffer)
+			}
+			sm.lock.Unlock()
+			continue
+		}
 		sentNotAcked := sm.sentNotAcked
 		bufCount := sm.buf.Size()
-		if !connected || (sentNotAcked == 0 && bufCount == 0) {
+		if sentNotAcked == 0 && bufCount == 0 {
 			sm.lock.Unlock()
 			continue
 		}
 		stalled := !sm.lastAckAt.IsZero() && time.Since(sm.lastAckAt) > 10*time.Second
 		if stalled {
 			log.Printf("[streammanager] STALL-WATCH jobid=%s connected=%v sentNotAcked=%d rwndSize=%d bufCount=%d bufTotal=%d headPos=%d maxAckedSeq=%d maxAckedRwnd=%d lastAckAgo=%s",
-				sm.jobId, connected, sentNotAcked, sm.rwndSize, bufCount, sm.buf.TotalSize(), sm.buf.HeadPos(), sm.maxAckedSeq, sm.maxAckedRwnd, time.Since(sm.lastAckAt))
+				sm.jobId, sm.connected, sentNotAcked, sm.rwndSize, bufCount, sm.buf.TotalSize(), sm.buf.HeadPos(), sm.maxAckedSeq, sm.maxAckedRwnd, time.Since(sm.lastAckAt))
 			sm.emitStatusLocked(wshrpc.StreamStateStalled)
 		}
 		sm.lock.Unlock()
@@ -223,6 +235,7 @@ func (sm *StreamManager) ClientConnected(streamId string, dataSender DataSender,
 	sm.streamId = streamId
 	sm.dataSender = dataSender
 	sm.connected = true
+	sm.parkedOnDiskBuffer = false
 	sm.rwndSize = rwndSize
 	sm.sentNotAcked = 0
 	sm.sendFailStreak = 0
@@ -303,6 +316,11 @@ func (sm *StreamManager) GetStreamDoneInfo() (done bool, streamError string) {
 func (sm *StreamManager) ClientDisconnected() {
 	sm.lock.Lock()
 	defer sm.lock.Unlock()
+
+	sm.parkedOnDiskBuffer = false
+	sm.DrainActive = false
+	sm.DrainTotalBytes = 0
+	sm.DrainRemainingBytes = 0
 
 	if !sm.connected {
 		return
@@ -422,6 +440,7 @@ func (sm *StreamManager) Close() {
 	sm.lock.Lock()
 	defer sm.lock.Unlock()
 	sm.closed = true
+	sm.parkedOnDiskBuffer = false
 	if sm.diskFile != nil {
 		diskFile := sm.diskFile
 		diskPath := sm.diskFile.Name()
@@ -552,6 +571,7 @@ func (sm *StreamManager) handleSendFailure() {
 	sm.ClientDisconnected()
 	sm.activateDiskBuffering()
 	sm.lock.Lock()
+	sm.parkedOnDiskBuffer = true
 	sm.emitStatusLocked(wshrpc.StreamStateDiskBuffer)
 	sm.lock.Unlock()
 }
