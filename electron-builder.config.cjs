@@ -12,6 +12,14 @@ if (!process.env.REMOTETERM_CONFIG_TEST) {
 
 const windowsShouldSign = !!process.env.SM_CODE_SIGNING_CERT_SHA1_HASH;
 
+// Notarize only when complete credentials are present. Empty/unset env vars
+// keep the ad-hoc build path unchanged (fork/PR builds stay green).
+const macNotarize = !!(
+    process.env.APPLE_API_KEY ||
+    process.env.APPLE_KEYCHAIN_PROFILE ||
+    (process.env.APPLE_ID && process.env.APPLE_APP_SPECIFIC_PASSWORD)
+);
+
 /**
  * @type {import('electron-builder').Configuration}
  * @see https://www.electron.build/configuration/configuration
@@ -78,6 +86,8 @@ const config = {
         ],
         category: "public.app-category.developer-tools",
         minimumSystemVersion: "12.0.0", // Electron 38 and later need macOS 12
+        hardenedRuntime: true,
+        notarize: macNotarize,
         extraResources: [
             {
                 from: "dist/tsunamiscaffold-${arch}",
