@@ -135,9 +135,12 @@ On an Apple Silicon Mac, `scripts/build-local-macos.sh` produces the same arm64 
 scripts/build-local-macos.sh            # pull latest main, then build
 scripts/build-local-macos.sh --no-pull  # build without pulling
 scripts/build-local-macos.sh --install  # build, then install to /Applications and relaunch
+scripts/build-local-macos.sh --sign     # sign with the Developer ID Application identity in the login keychain
 ```
 
 Artifacts land in `make/`. The script keeps itself current: pinned versions are read from the repo files on every run, so toolchain bumps need no script changes. If you change the macOS workflow's structure, check `scripts/build-local-macos.sh` — the two mirror each other.
+
+`--sign` signs the app, the server helper bundle, and the wsh binaries with the Developer ID Application identity in the login keychain. Set `NOTARY_PROFILE=<name>` (created with `xcrun notarytool store-credentials <name>`) to also notarize and staple. Without `--sign`, local builds remain ad-hoc, even when a Developer ID certificate is installed.
 
 ## Debugging
 

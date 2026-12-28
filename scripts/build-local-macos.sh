@@ -13,14 +13,25 @@
 #   build-local-macos.sh            # pull latest, then build
 #   build-local-macos.sh --no-pull  # build without pulling
 #   build-local-macos.sh --install  # build, then install to /Applications and relaunch
+#   build-local-macos.sh --sign     # sign with the Developer ID Application identity in the login keychain
 #
 # --install quits the running RemoteTerm before replacing it. Run it from
 # Terminal.app, NOT from inside RemoteTerm — quitting the app kills this
 # script's shell, aborting the install mid-way. The script refuses to run
 # --install from inside RemoteTerm for exactly that reason.
 #
-# Artifacts: ~/projects/remoteterm/make/*.dmg and make/*.zip (ad-hoc signed —
-# locally built dmgs carry no quarantine flag, so no Gatekeeper prompt).
+# --sign selects the Developer ID Application identity already in the login
+# keychain (export CSC_NAME) and signs the app, helper bundle, and wsh
+# binaries. Set NOTARY_PROFILE=<name> (created with `xcrun notarytool
+# store-credentials <name>`) to also notarize and staple; without it the local
+# build is signed only. Locally built dmgs carry no quarantine flag, so
+# signing alone is enough for Gatekeeper and the macOS Local Network grant.
+# Without --sign the build stays ad-hoc (CSC_IDENTITY_AUTO_DISCOVERY=false),
+# even when a Developer ID certificate is present in the keychain.
+#
+# Artifacts: ~/projects/remoteterm/make/*.dmg and make/*.zip (ad-hoc signed
+# unless --sign is passed; locally built dmgs carry no quarantine flag, so no
+# Gatekeeper prompt).
 
 set -euo pipefail
 
@@ -39,11 +50,13 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 DO_PULL=1
 DO_INSTALL=0
+DO_SIGN=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-pull) DO_PULL=0 ;;
         --install) DO_INSTALL=1 ;;
-        *) die "unknown argument: $1 (supported: --no-pull, --install)" ;;
+        --sign) DO_SIGN=1 ;;
+        *) die "unknown argument: $1 (supported: --no-pull, --install, --sign)" ;;
     esac
     shift
 done
@@ -130,6 +143,22 @@ if [ "$NEED_NPM" -eq 1 ]; then
     touch "$STAMP"
 else
     log "npm dependencies up to date"
+fi
+
+# --- signing -------------------------------------------------------------
+if [ "$DO_SIGN" -eq 1 ]; then
+    IDENTITY_FULL="$(security find-identity -v -p codesigning 2>/dev/null | grep 'Developer ID Application' | head -1 | sed -E 's/.*"(.*)".*/\1/' || true)"
+    [ -n "$IDENTITY_FULL" ] || die "no Developer ID Application identity in the login keychain (import the certificate/.p12 first)"
+    CSC_NAME="${IDENTITY_FULL#Developer ID Application: }"
+    export CSC_NAME
+    log "signing identity: $IDENTITY_FULL"
+    if [ -n "${NOTARY_PROFILE:-}" ]; then
+        export APPLE_KEYCHAIN=login.keychain
+        export APPLE_KEYCHAIN_PROFILE="$NOTARY_PROFILE"
+        log "notarizing with keychain profile: $NOTARY_PROFILE"
+    fi
+else
+    export CSC_IDENTITY_AUTO_DISCOVERY=false
 fi
 
 # --- build + package (same invocation as CI) -----------------------------

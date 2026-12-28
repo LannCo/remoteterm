@@ -38,4 +38,53 @@ describe("tsunami SDK packaging", () => {
             expect(block).toContain("- build:tsunamisdk");
         }
     });
+
+    it("enables hardened runtime and notarizes only when credentials are present", () => {
+        const require = createRequire(import.meta.url);
+        const configPath = path.join(RepoRoot, "electron-builder.config.cjs");
+        const envKeys = [
+            "APPLE_API_KEY",
+            "APPLE_API_KEY_ID",
+            "APPLE_API_ISSUER",
+            "APPLE_KEYCHAIN_PROFILE",
+            "APPLE_ID",
+            "APPLE_APP_SPECIFIC_PASSWORD",
+        ];
+        const saved: Record<string, string | undefined> = {};
+        for (const key of envKeys) {
+            saved[key] = process.env[key];
+            delete process.env[key];
+        }
+        const loadConfig = () => {
+            delete require.cache[require.resolve(configPath)];
+            return require(configPath);
+        };
+        process.env.REMOTETERM_CONFIG_TEST = "1";
+        try {
+            const adhoc = loadConfig();
+            expect(adhoc.mac.hardenedRuntime).toBe(true);
+            expect(adhoc.mac.notarize).toBe(false);
+
+            process.env.APPLE_API_KEY = "/tmp/AuthKey.p8";
+            process.env.APPLE_API_KEY_ID = "KEYID";
+            process.env.APPLE_API_ISSUER = "ISSUER";
+            expect(loadConfig().mac.notarize).toBe(true);
+
+            delete process.env.APPLE_API_KEY;
+            delete process.env.APPLE_API_KEY_ID;
+            delete process.env.APPLE_API_ISSUER;
+            process.env.APPLE_KEYCHAIN_PROFILE = "remoteterm-notary";
+            expect(loadConfig().mac.notarize).toBe(true);
+        } finally {
+            delete process.env.REMOTETERM_CONFIG_TEST;
+            for (const key of envKeys) {
+                if (saved[key] === undefined) {
+                    delete process.env[key];
+                } else {
+                    process.env[key] = saved[key];
+                }
+            }
+            delete require.cache[require.resolve(configPath)];
+        }
+    });
 });
